@@ -417,35 +417,101 @@ The most devastating attack chains combine multiple findings:
 
 ---
 
+## FINDING 10: Weak Bootstrap Data Encryption (PBKDF2 4096 Iterations)
+**Severity: MEDIUM**
+**Files:** `pkg/cluster/encrypt.go:25-50`
+
+### Vulnerability
+
+Bootstrap data in etcd is encrypted using AES-256-GCM with PBKDF2 key derivation, but the
+iteration count is only **4096** - far below the OWASP 2023 recommendation of 600,000+
+iterations for SHA1-based PBKDF2:
+
+```go
+// encrypt.go:38
+key := pbkdf2.Key([]byte(passphrase), []byte(salt), 4096, 32, sha1.New)
+```
+
+Additional weaknesses in the encryption:
+- **8-byte salt** (64 bits) - short by modern standards (128-bit recommended)
+- **SHA1 for PBKDF2** - weaker than SHA256/SHA512 variants
+- **12-character storage key** (`/bootstrap/<hash>`) derived from SHA256 of token - predictable
+
+### Chained Attack Sequence
+
+1. **Obtain etcd snapshot:** Via Finding 4 (localhost bypass) or compromised backup
+2. **Extract encrypted bootstrap data:** Read from etcd key `/bootstrap/<12-char-hash>`
+3. **GPU brute-force:** With 4096 PBKDF2 iterations, modern GPUs can test billions of
+   password candidates per second; a 16-byte hex token has 2^64 combinations but
+   weak/reused tokens reduce this significantly
+4. **Decrypt bootstrap data:** Extract all CA keys and credentials
+5. **Full cluster compromise:** Sign arbitrary certificates
+
+---
+
 ## Test Coverage Gaps
 
-The following critical auth paths lack unit or integration test coverage:
+Comprehensive test audit (44 test files, 18,159+ lines reviewed) revealed critical gaps:
 
-| Auth Path | Gap |
-|-----------|-----|
-| `verifyRemotePassword` fail-open | No test for fail-open on `ensure()` error |
-| `IsLocalOrHasRole` localhost bypass | No test for localhost access without auth |
-| Token rotation nil pointer | No test for nil `NewToken` in request |
-| CA replacement `force` parameter | No test for forced CA replacement bypassing validation |
-| `AlwaysAllowPaths` in Delegated auth | No test that verifies these paths skip authz correctly |
-| Authenticator `Combine()` ordering | No test for auth ordering when API server authenticator is added |
-| Config endpoint data exposure | No test verifying sensitive fields are excluded from JSON |
-| Bootstrap data access control | No test verifying bootstrap data auth requirements |
+### Files with NO Unit Tests
+| Critical File | Purpose | Test Status |
+|---------------|---------|-------------|
+| `pkg/server/auth/auth.go` | `IsLocalOrHasRole`, `HasRole`, `Delegated`, `MaxInFlight` | **NO TESTS** |
+| `pkg/daemons/control/tunnel.go` | Tunnel authorizer, CONNECT handler, `system:node:` extraction | **NO TESTS** |
+| `pkg/nodepassword/validate.go` | `GetNodeAuthValidator`, deferred verification, fail-open | **NO DEDICATED TESTS** |
+
+### Auth Paths with No Test Coverage
+| Auth Path | Gap | Impact |
+|-----------|-----|--------|
+| `verifyRemotePassword` fail-open | No test for fail-open on `ensure()` error | Finding 2 untested |
+| `IsLocalOrHasRole` localhost bypass | No test for 127.0.0.1/::1 detection | Finding 4 untested |
+| Token rotation nil pointer | No test for nil `NewToken` in request | Finding 5 untested |
+| CA replacement `force` parameter | No test for forced CA replacement | Finding 6 untested |
+| `AlwaysAllowPaths` in Delegated auth | No test verifying authz skip | Finding 9 untested |
+| Authenticator `Combine()` ordering | No test for auth union ordering | Auth ordering untested |
+| Config endpoint data exposure | No test verifying IPSECPSK excluded | Finding 3 untested |
+| Bootstrap data access control | No test verifying auth requirements | Finding 7 untested |
+| Static file path traversal | No test for `/static/*` safety | Path traversal untested |
+| Tunnel `authorizer` function | No test for `system:node:` parsing | Impersonation untested |
+| Webhook-blocked secret creation | No test for webhook outage scenario | Finding 2 trigger untested |
+| Concurrent auth request handling | No test for race conditions | TOCTOU untested |
+
+### Partially Tested (Indirect Coverage Only)
+| Component | Coverage Source | Gap |
+|-----------|---------------|-----|
+| Deferred password verification | `handlers_test.go` (cases 104-107) | Only "core not ready" tested, not `ensure()` failure |
+| `/cacerts` endpoint | `handlers_test.go` "R00 anonymous" | Only happy-path tested |
+| Bootstrap data | `handlers_test.go` "N00" | Only auth check tested, not data contents |
 
 ---
 
 ## Recommendations
 
+### Critical (Immediate Action)
 1. **Remove fail-open behavior** in `validate.go:86-93` - secret creation errors should reject
    the request, not defer verification
 2. **Add `json:"-"` to `IPSECPSK`** in `Control` struct (line 231) and deliver it through a
    separate authenticated channel
-3. **Remove `force` parameter** from CA certificate replacement, or add additional authorization
-   checks (e.g., require local access)
-4. **Add nil check** for `NewToken` in `token.go:48`
+3. **Add nil check** for `NewToken` in `token.go:48` before dereferencing
+
+### High Priority
+4. **Remove `force` parameter** from CA certificate replacement, or add additional authorization
+   checks (e.g., require local access only)
 5. **Restrict `AlwaysAllowPaths`** in Delegated auth - pprof should require specific RBAC
-6. **Add rate limiting** to unauthenticated endpoints (`/cacerts`)
+6. **Increase PBKDF2 iterations** in `encrypt.go:38` from 4096 to at least 600,000
 7. **Implement timeout** on deferred password verification window
-8. **Add integration tests** for all identified test coverage gaps
+
+### Medium Priority
+8. **Add rate limiting** to unauthenticated endpoints (`/cacerts`)
 9. **Review `IsLocalOrHasRole`** usage - consider requiring minimal auth even for localhost
 10. **Encrypt IPSECPSK** in config responses or deliver it through bootstrap-only channels
+
+### Test Coverage (High Priority)
+11. **Create `pkg/server/auth/auth_test.go`** with dedicated tests for:
+    - `IsLocalOrHasRole` localhost detection (IPv4, IPv6, spoofed)
+    - `HasRole` with various role/group combinations
+    - `Delegated` auth with `AlwaysAllowPaths` verification
+12. **Create tunnel authorizer tests** covering `system:node:` prefix extraction, empty users,
+    and invalid formats
+13. **Add fail-open regression tests** for webhook-blocked secret creation scenarios
+14. **Add security regression tests** for each finding in this report
